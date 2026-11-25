@@ -1,30 +1,50 @@
 import argparse
-import fcntl
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 HERE = Path(__file__).resolve().parent
-EGO = Path.home() / ".local/bin/ego-browser"
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
-FFPROBE = "/opt/homebrew/bin/ffprobe"
+TOOL_PATHS = {
+    "ego-browser": Path.home() / ".local/bin/ego-browser",
+    "ffmpeg": Path("/opt/homebrew/bin/ffmpeg"),
+    "ffprobe": Path("/opt/homebrew/bin/ffprobe"),
+}
+TOOL_ENV = {name: "FLOW_BRIDGE_" + name.upper().replace("-", "_") for name in TOOL_PATHS}
 FLOW_URL = re.compile(r"https://flow\.google\.com/project/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/?")
 JOB_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
-KST = ZoneInfo("Asia/Seoul")
+KST = timezone(timedelta(hours=9), "KST")
 
 
 class BridgeError(Exception):
     pass
+
+
+def executable(name):
+    override = os.environ.get(TOOL_ENV[name])
+    path = shutil.which(override or name)
+    if path:
+        return path
+    fallback = TOOL_PATHS[name]
+    if not override and sys.platform == "darwin" and os.access(fallback, os.X_OK) and fallback.is_file():
+        return str(fallback)
+    raise BridgeError(f"{name} 실행 파일을 찾을 수 없습니다. 설치 후 앱을 다시 시작하세요.")
 
 
 def now():
@@ -45,12 +65,22 @@ def project_url(value):
 
 @contextmanager
 def browser_lock():
-    lock_dir = Path.home() / "Library/Application Support/google-flow-bridge"
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    else:
+        base = Path.home() / "Library/Application Support"
+    lock_dir = base / "google-flow-bridge"
     lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (lock_dir / "browser.lock").open("a") as lock:
+    with (lock_dir / "browser.lock").open("a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if not isinstance(error, BlockingIOError) and error.errno != errno.EACCES:
+                raise
             raise BridgeError("다른 에이전트가 Flow를 사용 중입니다. 끝난 뒤 다시 실행하세요.") from None
         yield
 
@@ -92,12 +122,13 @@ def load_job(path):
 
 
 def browser(action, **data):
-    identity = data.get("manifest") or data["project_url"]
+    identity = data.get("manifest") or data.get("project_url") or action
     space_name = "Flow Bridge " + hashlib.sha256(identity.encode()).hexdigest()[:12]
     message = json.dumps({"action": action, "space_name": space_name, **data}, ensure_ascii=True)
     script = f"const job = {message};\n" + (HERE / "flow-browser.js").read_text(encoding="utf-8")
     try:
-        result = subprocess.run([EGO, "nodejs"], input=script, text=True,
+        result = subprocess.run([executable("ego-browser"), "nodejs"], input=script, encoding="utf-8",
+                                errors="replace",
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 timeout=100, check=False)
     except subprocess.TimeoutExpired:
@@ -111,9 +142,71 @@ def browser(action, **data):
     raise BridgeError("Ego Lite가 유효한 응답을 반환하지 않았습니다. 앱과 Flow 로그인 상태를 확인하세요.")
 
 
+def doctor(flow=False):
+    paths = {name: executable(name) for name in TOOL_PATHS}
+    for name, executable_path in paths.items():
+        args = ["nodejs"] if name == "ego-browser" else ["-version"]
+        marker = "Flow Bridge 준비"
+        result = subprocess.run([executable_path, *args], capture_output=True, encoding="utf-8",
+                                errors="replace", input=f"console.log({json.dumps(marker)})\n"
+                                if name == "ego-browser" else None, timeout=25)
+        if result.returncode or (name == "ego-browser" and marker not in result.stdout + result.stderr):
+            raise BridgeError(f"{name} 실행 점검에 실패했습니다. 설치 상태를 확인하세요.")
+    result = {"status": "ready", "executables": paths}
+    if flow:
+        with browser_lock():
+            result.update(browser("doctor"))
+    return result
+
+
+def register_codex():
+    config_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    config = config_dir / "config.toml"
+    command = str(Path(sys.executable).absolute())
+    args = [str(HERE / "bridge.py"), "serve"]
+    env = {key: executable(name) for name, key in TOOL_ENV.items()}
+    settings = {"command": command, "args": args, "startup_timeout_sec": 30,
+                "tool_timeout_sec": 960, "env": env}
+    had_config = config.exists()
+    original = config.read_bytes() if had_config else b""
+    try:
+        content = original.decode("utf-8")
+        existing = tomllib.loads(content).get("mcp_servers", {}).get("google-flow")
+    except (ValueError, AttributeError) as error:
+        raise BridgeError(f"Codex 설정을 읽을 수 없습니다. {config}") from error
+    if existing is not None:
+        if not isinstance(existing, dict) or any(existing.get(key) != value for key, value in settings.items()):
+            raise BridgeError(f"다른 google-flow 설정이 이미 있습니다. {config}에서 기존 연결을 확인하세요.")
+        return {"status": "already_registered", "config": str(config)}
+
+    section = "\n\n[mcp_servers.google-flow]\n"
+    for key, value in settings.items():
+        if key != "env":
+            section += f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+    section += "\n[mcp_servers.google-flow.env]\n"
+    for key, value in env.items():
+        section += f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+    try:
+        tomllib.loads(content + section)
+    except ValueError as error:
+        raise BridgeError(f"기존 Codex 설정에 서버를 추가할 수 없습니다. {config}") from error
+    config_dir.mkdir(parents=True, exist_ok=True)
+    temp = config.with_name(f".config.{uuid4().hex}.tmp")
+    try:
+        with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+            file.write(original + section.encode("utf-8"))
+        if config.exists() != had_config or (had_config and config.read_bytes() != original):
+            raise BridgeError("설치 중 Codex 설정이 변경됐습니다. 설치를 다시 실행하세요.")
+        os.replace(temp, config)
+    finally:
+        temp.unlink(missing_ok=True)
+    return {"status": "registered", "config": str(config)}
+
+
 def probe(path):
-    result = subprocess.run([FFPROBE, "-v", "error", "-show_format", "-show_streams",
-                             "-of", "json", str(path)], capture_output=True, text=True, timeout=20)
+    result = subprocess.run([executable("ffprobe"), "-v", "error", "-show_format", "-show_streams",
+                             "-of", "json", str(path)], capture_output=True, encoding="utf-8",
+                            errors="replace", timeout=20)
     if result.returncode:
         raise BridgeError("FFprobe가 영상 파일을 읽지 못했습니다.")
     info = json.loads(result.stdout)
@@ -220,13 +313,13 @@ def edit(source, output, start_seconds=0.0, end_seconds=None, mute=False):
     if not 0 <= start_seconds < end_seconds <= source_info["duration"] + 0.02:
         raise BridgeError("트림 구간은 영상의 재생 길이 안에 있어야 합니다.")
     temp = output.with_name("." + uuid4().hex + ".mp4")
-    args = [FFMPEG, "-nostdin", "-v", "error", "-n", "-ss", str(start_seconds), "-i", str(source),
+    args = [executable("ffmpeg"), "-nostdin", "-v", "error", "-n", "-ss", str(start_seconds), "-i", str(source),
             "-t", str(end_seconds - start_seconds), "-map", "0:v:0", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
     if not mute:
         args.extend(["-map", "0:a:0?", "-c:a", "aac"])
     try:
         result = subprocess.run(args + ["-movflags", "+faststart", str(temp)],
-                                capture_output=True, text=True, timeout=300)
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=300)
         if result.returncode:
             raise BridgeError("FFmpeg 편집에 실패했습니다.")
         media = probe(temp)
@@ -249,9 +342,9 @@ def silence_plan(source, threshold_db=-35.0, minimum_seconds=0.65, padding_secon
     if not media["has_audio"]:
         return {"source": str(source), "duration": media["duration"], "status": "no_audio", "cuts": []}
     audio_filter = f"silencedetect=noise={threshold_db}dB:duration={minimum_seconds}"
-    result = subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-i", str(source), "-map", "0:a:0",
+    result = subprocess.run([executable("ffmpeg"), "-nostdin", "-hide_banner", "-i", str(source), "-map", "0:a:0",
                              "-af", audio_filter, "-f", "null", "-"], capture_output=True,
-                            text=True, timeout=900)
+                            encoding="utf-8", errors="replace", timeout=900)
     if result.returncode:
         raise BridgeError("FFmpeg가 오디오의 무음 구간을 분석하지 못했습니다.")
     duration = media["duration"]
@@ -367,6 +460,9 @@ def main():
     cmd.add_argument("--threshold-db", type=float, default=-35)
     cmd.add_argument("--minimum-seconds", type=float, default=0.65)
     cmd.add_argument("--padding-seconds", type=float, default=0.12)
+    cmd = commands.add_parser("doctor")
+    cmd.add_argument("--flow", action="store_true", help="Ego Lite에서 Flow 시작 화면도 확인합니다.")
+    commands.add_parser("register-codex")
     commands.add_parser("serve")
     options = vars(parser.parse_args())
     command = options.pop("command")
@@ -374,6 +470,8 @@ def main():
         if command == "serve":
             serve()
             return
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
         if command == "generate":
             deadline = time.monotonic() + options.pop("wait_seconds")
             result = start(**options)
@@ -386,7 +484,8 @@ def main():
             result = start(workspace="", job_id="", **options)
         else:
             result = {"start": start, "collect": collect, "pull": pull,
-                      "edit": edit, "status": status, "silence-plan": silence_plan}[command](**options)
+                      "edit": edit, "status": status, "silence-plan": silence_plan,
+                      "doctor": doctor, "register-codex": register_codex}[command](**options)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("status") in ("pending", "flow_error"):
             sys.exit(2)

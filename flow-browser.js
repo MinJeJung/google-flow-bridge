@@ -7,6 +7,7 @@ const TILE = "flow-video-tile";
 const CREDIT = 'a[href*="g1_ai_credit_menu"]';
 const LENGTH = 'input[type="range"][aria-label="길이"]';
 const fs = await import("node:fs/promises");
+const path = await import("node:path");
 let task;
 let stage = "작업 공간 연결";
 
@@ -157,7 +158,7 @@ async function uploadFrame(p) {
   const chooser = await chooserPromise;
   const receipt = await chooser.setFiles([job.first_frame]);
   if (receipt.dialog) throw new Error("Flow 이미지 입력에서 사용자 확인이 필요합니다.");
-  const filename = job.first_frame.split("/").at(-1);
+  const filename = path.basename(job.first_frame);
   await p.waitForFunction(name => [...document.querySelectorAll('[role="option"]')].some(
     option => option.innerText.split("\n").includes(name)), filename, { timeout: 16000 });
   await p.click('loc=role:button[name="프롬프트에 추가"]', { label: "시작 프레임으로 업로드 이미지 적용" });
@@ -249,7 +250,19 @@ try {
   task = await taskSpace(job.space_id ?? job.space_name);
   const p = task.page("p1");
 
-  if (job.action === "start" || job.action === "preflight") {
+  if (job.action === "doctor") {
+    stage = "Flow 시작 화면 확인";
+    try {
+      await p.goto(HOME, { timeout: 15000 });
+      await p.waitForSelector('loc=role:button[name="새 프로젝트"]', { state: "visible", timeout: 10000 });
+      if (new URL(await p.url()).origin !== new URL(HOME).origin) throw new Error("Flow 주소를 확인하세요.");
+    } catch {
+      throw new Error("Ego Lite에서 Flow에 직접 로그인하고 한국어 화면에 ‘새 프로젝트’가 표시되는지 확인하세요.");
+    } finally {
+      await task.finish({ keep: [] });
+    }
+    result({ flow_ui: "ready" });
+  } else if (job.action === "start" || job.action === "preflight") {
     stage = "클립 작업 열기";
     if (job.action === "start") {
       const url = await createProject(p);

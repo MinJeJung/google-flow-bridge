@@ -1,6 +1,39 @@
 # Google Flow Bridge
 
-Mac의 Ego Lite 로그인 세션으로 Flow 영상 클립을 생성하고 원본 MP4를 로컬 편집 폴더에 저장합니다. Codex, Claude Code, Antigravity에 같은 stdio MCP 서버가 등록되어 있습니다. 새 대화나 MCP 새로고침에서 `google-flow`가 표시됩니다.
+Ego Lite 로그인 세션으로 Google Flow 영상 클립을 생성하고 원본 MP4를 로컬 편집 폴더에 저장합니다. `google-flow`는 Codex, Claude Code, Antigravity에서 사용할 수 있는 로컬 stdio MCP 서버입니다.
+
+## Windows 10·11에서 Codex에 연결
+
+1. [Ego Lite](https://lite.ego.app/)를 설치하고 첫 설정을 마칩니다. Ego Lite에서 [Google Flow](https://flow.google.com/)에 직접 로그인합니다. Google 계정의 웹 표시 언어를 한국어로 설정한 뒤 Flow를 다시 열어 **새 프로젝트** 버튼이 보이는지 확인합니다. Flow UI 자동화는 한국어 화면을 기준으로 합니다.
+2. GitHub에서 **Code → Download ZIP**으로 프로젝트를 받고, `%LOCALAPPDATA%\GoogleFlowBridge` 같은 로컬 폴더에 압축을 풉니다. 기존 영상 작업 폴더도 NTFS 로컬 디스크에 두세요.
+3. 새 PowerShell 창에서 `setup-windows.ps1`이 있는 폴더로 이동하고 실행합니다. ZIP에서 받은 스크립트가 차단된 경우 파일을 확인한 후 `Unblock-File .\setup-windows.ps1`을 먼저 실행합니다.
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup-windows.ps1
+   ```
+
+   설치 스크립트는 필요한 경우 WinGet으로 `uv`와 FFmpeg를 설치합니다. `uv`가 Python 3.12 가상환경과 잠금 파일의 의존성을 준비합니다. 이어서 Ego Lite와 한국어 Flow 시작 화면을 확인하고 Codex 설정에 서버를 추가합니다. 이미 다른 `google-flow` 서버가 등록되어 있으면 기존 설정을 확인할 수 있도록 중단합니다.
+
+4. Codex를 다시 시작해서 새 대화를 엽니다. 터미널에서 `codex mcp get google-flow`로 등록을 확인할 수 있습니다. Flow 시작 화면을 다시 점검하려면 다음 명령을 실행합니다. 화면만 확인하며 크레딧을 사용하지 않습니다.
+
+   ```powershell
+   .\.venv\Scripts\python.exe .\bridge.py doctor --flow
+   ```
+
+터미널에서 브리지를 직접 실행할 때는 아래 예시의 `flow-bridge`를 `.\.venv\Scripts\python.exe .\bridge.py`로 바꿉니다. 예시에서 여러 줄을 잇는 `\`는 PowerShell에서 빼고 한 줄로 입력합니다.
+
+## macOS에서 연결
+
+Ego Lite와 FFmpeg를 설치하고 Ego Lite의 한국어 Flow 화면에 로그인합니다. 저장소 폴더에서 `uv sync --locked --python 3.12`를 실행합니다. `.venv/bin/python bridge.py doctor --flow`로 확인합니다. 새로 연결할 때는 `codex mcp add google-flow -- /절대/프로젝트/경로/.venv/bin/python /절대/프로젝트/경로/bridge.py serve`를 사용합니다.
+
+## GTAI-1/flow-mcp와 비교
+
+| 항목 | Google Flow Bridge | [GTAI-1/flow-mcp](https://github.com/GTAI-1/flow-mcp) |
+|---|---|---|
+| 브라우저 | Ego Lite 로그인 세션과 한국어 Flow UI | 전용 Chrome 프로필에서 CDP로 Flow 조작 |
+| Windows 준비 | PowerShell로 의존성 설치, 환경 점검, Codex 등록 | Node.js 22 이상, `npm install`, 빌드, 전용 Chrome 로그인, MCP 등록 |
+| 영상 작업 | 단일 영상 제출, 원본 회수, FFprobe 검증, 트림·음소거·무음 분석 | 여러 장면 생성 및 연결, 로컬 Flow Studio 패널, 편집·내레이션 도구 |
+| 크레딧 확인 | 생성 승인과 상한 필수. 제출 직전에 가격·영상 옵션 재확인 | Flow 화면의 예상 가격을 확인하고 상한을 넘는 장면을 건너뜀 |
 
 ## 생성과 회수
 
@@ -44,4 +77,4 @@ MCP에는 `flow_start`, `flow_collect`, `flow_status`, `flow_pull`, `flow_edit`,
 
 ## 환경과 검증 범위
 
-Ego Lite 로그인 세션과 한국어 Flow UI, Homebrew의 FFmpeg와 FFprobe를 사용합니다. 같은 Mac에서 실행되는 여러 클라이언트의 브라우저 작업을 직렬화합니다. 기존 MP4 회수, FFmpeg 편집, 무음 컷 후보, 생성 설정·가격, MCP 도구 등록을 확인했습니다. 유료 생성과 HyperFrames 렌더는 실제 실행이 필요합니다.
+같은 기기에서 여러 클라이언트가 동시에 Flow를 조작하지 않도록 파일 잠금을 사용합니다. GitHub Actions에서 Windows와 macOS의 MCP 초기화, 크레딧 승인 확인, 파일 잠금, Codex 등록과 스크립트 문법을 검사합니다. Windows 데스크톱에서 Ego Lite 로그인 이후의 영상 생성과 다운로드는 실제 계정에서 확인해야 합니다.
