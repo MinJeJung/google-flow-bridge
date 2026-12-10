@@ -4,6 +4,9 @@ const MODEL = 'button[aria-label="모델 제품군 선택"]';
 const EDITOR = '[role="textbox"][contenteditable="true"]';
 const GENERATE = 'button[aria-label="생성 시작"]';
 const TILE = "flow-video-tile";
+const IMAGE_TILE = "flow-image-tile";
+const ASPECT_BTN = 'button[aria-label^="가로세로 비율"]';
+const ADD_ASSET = 'button[aria-label="프롬프트 상자에 소재 추가"]';
 const CREDIT = 'a[href*="g1_ai_credit_menu"]';
 const LENGTH = 'input[type="range"][aria-label="길이"]';
 const fs = await import("node:fs/promises");
@@ -14,6 +17,7 @@ let stage = "작업 공간 연결";
 const result = (value) => console.log("FLOW_BRIDGE " + JSON.stringify(value));
 const click = (p, selector, label) => p.click("loc=css:" + selector, { label });
 const wait = (p, selector) => p.waitForSelector("loc=css:" + selector, { state: "visible", timeout: 9000 });
+const normalizeModel = (name) => String(name || "").replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\s]+/u, "").trim();
 
 async function updateState(fields) {
   const state = JSON.parse(await fs.readFile(job.manifest, "utf8"));
@@ -41,8 +45,10 @@ function settings(p) {
       }));
     }
     const slider = document.querySelector(length);
+    const aspectBtn = document.querySelector('button[aria-label^="가로세로 비율"]');
     return {
       model: document.querySelector(model)?.innerText.split("\n")[0].trim(),
+      aspectLabel: aspectBtn?.getAttribute("aria-label") || aspectBtn?.innerText.split("\n")[0].trim() || "",
       credit: document.querySelector(credit)?.innerText.trim(),
       groups,
       length: slider?.parentElement?.parentElement?.innerText.match(/(\d+)초/)?.[1],
@@ -101,16 +107,76 @@ async function closeSettings(p) {
   await p.waitForFunction(model => !document.querySelector(model), MODEL, { timeout: 3500 });
 }
 
+async function selectModel(p, wantedModel) {
+  const targetNorm = normalizeModel(wantedModel);
+  const current = normalizeModel((await settings(p)).model);
+  if (current === targetNorm) return;
+  await click(p, MODEL, "모델 목록 열기");
+  await p.waitForFunction(() => document.querySelectorAll('[role="menuitem"]').length > 0, undefined, { timeout: 5000 });
+  const clicked = await p.evaluate((norm) => {
+    const clean = (s) => String(s || "").replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\s]+/u, "").trim();
+    const items = [...document.querySelectorAll('[role="menuitem"]')];
+    const idx = items.findIndex(m => clean(m.innerText.split("\n")[0]) === norm || clean(m.innerText).includes(norm));
+    if (idx < 0) return -1;
+    return idx;
+  }, targetNorm);
+  if (clicked < 0) throw new Error("요청한 Flow 모델을 찾을 수 없습니다: " + wantedModel);
+  await p.click('css=[role="menuitem"] >> nth=' + clicked, { label: "지정한 Flow 모델 선택" });
+  await p.waitForFunction(({ selector, norm }) => {
+    const clean = (s) => String(s || "").replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\s]+/u, "").trim();
+    const txt = document.querySelector(selector)?.innerText.split("\n")[0].trim();
+    return clean(txt) === norm;
+  }, { selector: MODEL, norm: targetNorm }, { timeout: 6500 });
+}
+
+async function selectAspect(p, aspect) {
+  const snap = await settings(p);
+  if (snap.groups["가로세로 비율"]) {
+    await radio(p, "가로세로 비율", aspect);
+    return;
+  }
+  if (snap.aspectLabel.includes(aspect)) return;
+  await click(p, ASPECT_BTN, "가로세로 비율 목록 열기");
+  await p.waitForFunction(() => document.querySelectorAll('[role="menuitemradio"]').length > 0, undefined, { timeout: 5000 });
+  const idx = await p.evaluate((target) => {
+    const items = [...document.querySelectorAll('[role="menuitemradio"]')];
+    return items.findIndex(m => {
+      const firstLine = m.innerText.split("\n")[0].trim();
+      return firstLine === target || m.innerText.includes(target);
+    });
+  }, aspect);
+  if (idx < 0) throw new Error("요청한 가로세로 비율을 찾을 수 없습니다: " + aspect);
+  await p.click('css=[role="menuitemradio"] >> nth=' + idx, { label: "가로세로 비율 선택" });
+  await p.waitForFunction(({ sel, target }) => {
+    const btn = document.querySelector(sel);
+    return (btn?.getAttribute("aria-label") || btn?.innerText || "").includes(target);
+  }, { sel: ASPECT_BTN, target: aspect }, { timeout: 4500 });
+}
+
+function checkImageSettings(snapshot, wanted) {
+  for (const [group, value] of Object.entries(wanted)) {
+    if (!snapshot.groups[group]) continue;
+    const current = snapshot.groups[group]?.filter(option => option.selected) ?? [];
+    if (current.length !== 1 || !current[0].text.includes(value)) {
+      throw new Error("설정을 확인할 수 없습니다. " + group + " " + value);
+    }
+  }
+  if (!snapshot.groups["가로세로 비율"] && !snapshot.aspectLabel.includes(job.aspect)) {
+    throw new Error("가로세로 비율을 확인할 수 없습니다. " + job.aspect);
+  }
+  if (normalizeModel(snapshot.model) !== normalizeModel(job.model)) {
+    throw new Error("선택된 모델이 요청과 다릅니다.");
+  }
+  const quote = snapshot.credit?.match(/^([\d,]+)\s*크레딧$/);
+  if (!quote) throw new Error("Flow 화면에서 예상 크레딧을 확인하지 못했습니다.");
+  return Number(quote[1].replaceAll(",", ""));
+}
+
 async function configure(p) {
   await click(p, SETTINGS, "Flow 생성 설정 열기");
   await radio(p, "모드", "동영상");
   await radio(p, "동영상 유형", "프레임");
-  if ((await settings(p)).model !== job.model) {
-    await click(p, MODEL, "영상 모델 목록 열기");
-    await click(p, '[role="menuitem"]:has-text(' + JSON.stringify(job.model) + ')', "지정한 영상 모델 선택");
-    await p.waitForFunction(({ selector, model }) => document.querySelector(selector)?.innerText.split("\n")[0].trim() === model,
-                            { selector: MODEL, model: job.model }, { timeout: 6500 });
-  }
+  await selectModel(p, job.model);
   const wanted = {
     "모드": "동영상",
     "동영상 유형": "프레임",
@@ -128,14 +194,62 @@ async function configure(p) {
   return quote;
 }
 
+async function configureImage(p) {
+  await click(p, SETTINGS, "Flow 이미지 생성 설정 열기");
+  await radio(p, "모드", "이미지");
+  await selectModel(p, job.model);
+  await selectAspect(p, job.aspect);
+  const snapAfterModel = await settings(p);
+  if (snapAfterModel.groups["이미지 해상도"]) {
+    await radio(p, "이미지 해상도", job.resolution);
+  }
+  if (job.thinking && snapAfterModel.groups["사고 수준"]) {
+    await radio(p, "사고 수준", job.thinking);
+  }
+  const countVal = "x" + (job.count || 1);
+  if (snapAfterModel.groups["출력 수"]) {
+    await radio(p, "출력 수", countVal);
+  }
+  const wanted = {
+    "모드": "이미지",
+    "이미지 해상도": job.resolution,
+    "출력 수": countVal,
+  };
+  if (job.thinking) wanted["사고 수준"] = job.thinking;
+  const quote = checkImageSettings(await settings(p), wanted);
+  await closeSettings(p);
+  return quote;
+}
+
 async function assertComposer(p) {
   await wait(p, EDITOR);
-  const empty = await p.evaluate(({ editor, tile }) => {
-    const agent = document.querySelector("button.agent-mode-chip");
+  const empty = await p.evaluate(({ editor, tile, imageTile }) => {
+    const agent = document.querySelector('button.agent-mode-chip, button[aria-label="Flow 에이전트"]');
     return !document.querySelector(editor)?.innerText.trim() &&
-      agent?.getAttribute("aria-pressed") === "false" && !document.querySelector(tile);
-  }, { editor: EDITOR, tile: TILE });
+      agent?.getAttribute("aria-pressed") === "false" &&
+      !document.querySelector(tile) && !document.querySelector(imageTile);
+  }, { editor: EDITOR, tile: TILE, imageTile: IMAGE_TILE });
   if (!empty) throw new Error("빈 프로젝트와 비활성 에이전트 모드를 확인할 수 없습니다.");
+}
+
+async function uploadReferenceImage(p) {
+  await click(p, ADD_ASSET, "프롬프트 참조 소재 추가 열기");
+  const upload = 'button[mattooltip="미디어 업로드"]';
+  await wait(p, upload);
+  const chooserPromise = p.waitForFileChooser({ timeout: 8000 });
+  chooserPromise.catch(() => {});
+  await click(p, upload, "참조 이미지 파일 선택");
+  const chooser = await chooserPromise;
+  const receipt = await chooser.setFiles([job.reference_image]);
+  if (receipt.dialog) throw new Error("Flow 이미지 입력에서 사용자 확인이 필요합니다.");
+  const filename = path.basename(job.reference_image);
+  await p.waitForFunction(name => [...document.querySelectorAll('[role="option"]')].some(
+    option => option.innerText.split("\n").includes(name)), filename, { timeout: 16000 });
+  const addBtn = await p.evaluate(() => Boolean([...document.querySelectorAll('button')].find(b => b.innerText.includes("프롬프트에 추가"))));
+  if (addBtn) {
+    await p.click('loc=role:button[name="프롬프트에 추가"]', { label: "참조 이미지 프롬프트 적용" });
+  }
+  await p.waitForFunction(() => Boolean(document.querySelector('button[aria-label="이미지 소재"], img[alt*="소재"]')), undefined, { timeout: 16000 }).catch(() => {});
 }
 
 async function fillPrompt(p) {
@@ -198,11 +312,101 @@ function tileButton(asset, label) {
     JSON.stringify(label) + "]";
 }
 
-async function readPrompt(p, asset) {
+async function getImageTiles(p) {
+  return p.evaluate(tile => [...document.querySelectorAll(tile)].map((node, index) => {
+    const img = node.querySelector('img[alt*="사용자 이미지"], img[src*="/asb/"], img');
+    return {
+      index,
+      title: node.closest('[role="group"]')?.getAttribute("aria-label") ||
+        node.querySelector("button.footer-left")?.getAttribute("aria-label") || "",
+      ready: Boolean(node.querySelector('button[aria-label="옵션 더보기"]') &&
+        img && img.complete && img.naturalWidth > 0),
+    };
+  }), IMAGE_TILE);
+}
+
+function imageTileButton(asset, label) {
+  return "xpath=(//" + IMAGE_TILE + ")[" + (asset.index + 1) + "]//button[@aria-label=" +
+    JSON.stringify(label) + "]";
+}
+
+function detectImageExtension(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return ".png";
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return ".jpg";
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return ".webp";
+  return null;
+}
+
+async function hoverTile(p, tileSel, index) {
+  const box = await p.evaluate(({ sel, idx }) => {
+    const node = document.querySelectorAll(sel)[idx];
+    const target = node?.querySelector(".container") || node;
+    if (!target) return null;
+    const r = target.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }, { sel: tileSel, idx: index });
+  if (box && box.x > 0 && box.y > 0) {
+    await p.mouse.move(box.x, box.y);
+    await p.waitForTimeout(250);
+  }
+}
+
+async function downloadImage(p, asset, idx = 0) {
+  await hoverTile(p, IMAGE_TILE, asset.index);
+  await p.click(imageTileButton(asset, "옵션 더보기"), { label: "이미지 원본 메뉴 열기" });
+  await clickItem(p, "다운로드");
+  await p.waitForFunction(
+    () => [...document.querySelectorAll('[role="menuitem"]')].some(m => /^(1K|2K|4K)\b/.test(m.innerText.trim())),
+    undefined,
+    { timeout: 6000 }
+  );
+  const resTag = job.resolution || "2K";
+  const menuIdx = await p.evaluate((preferred) => {
+    const items = [...document.querySelectorAll('[role="menuitem"]')];
+    const candidates = items
+      .map((el, i) => ({ i, txt: el.innerText.replace(/\s+/g, " ").trim() }))
+      .filter(x => /^(1K|2K|4K)\b/.test(x.txt));
+    const origPreferred = candidates.find(x => x.txt.startsWith(preferred) && x.txt.includes("원본 크기"));
+    if (origPreferred) return origPreferred.i;
+    const exactPreferred = candidates.find(x => x.txt.startsWith(preferred));
+    if (exactPreferred) return exactPreferred.i;
+    const anyOrig = candidates.find(x => x.txt.includes("원본 크기"));
+    return anyOrig ? anyOrig.i : (candidates[0] ? candidates[0].i : -1);
+  }, resTag);
+  if (menuIdx < 0) {
+    throw new Error("이미지의 다운로드 해상도 옵션을 확인하지 못했습니다.");
+  }
+  const pending = p.waitForEvent("download", { timeout: 25000 });
+  pending.catch(() => {});
+  await p.click('css=[role="menuitem"] >> nth=' + menuIdx, { label: "이미지 다운로드 선택" });
+  const file = await pending;
+  const suffixStem = idx === 0 ? "source" : "source_" + (idx + 1);
+  const temporary = job.manifest.replace(/flow-job\.json$/, suffixStem + ".download.tmp");
+  try {
+    await file.saveAs(temporary);
+    const handle = await fs.open(temporary, "r");
+    let ext;
+    try {
+      const header = Buffer.alloc(16);
+      await handle.read(header, 0, 16, 0);
+      ext = detectImageExtension(header);
+      if (!ext) throw new Error("다운로드된 파일이 PNG/JPG/WebP 이미지가 아닙니다.");
+    } finally {
+      await handle.close();
+    }
+    const target = job.manifest.replace(/flow-job\.json$/, suffixStem + ext);
+    await fs.link(temporary, target);
+    return { title: asset.title, original_name: file.suggestedFilename(), path: target };
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
+  }
+}
+
+async function readPrompt(p, asset, tileSel = TILE, btnFn = tileButton) {
   if (await p.evaluate(editor => document.querySelector(editor)?.innerText.trim(), EDITOR)) return;
   try {
-    await p.hover("css=" + TILE + " >> nth=" + asset.index, { label: "클립 프롬프트 조작 표시" });
-    await p.click(tileButton(asset, "프롬프트 재사용"), { label: "기존 생성 프롬프트 읽기" });
+    await hoverTile(p, tileSel, asset.index);
+    await p.click(btnFn(asset, "프롬프트 재사용"), { label: "기존 생성 프롬프트 읽기" });
     await p.waitForFunction(editor => Boolean(document.querySelector(editor)?.innerText.trim()),
                             EDITOR, { timeout: 5000 });
     const prompt = await p.evaluate(editor => document.querySelector(editor)?.innerText.trim(), EDITOR);
@@ -331,6 +535,92 @@ try {
       await download(p, selected[0]);
       if (job.action === "pull") {
         await readPrompt(p, selected[0]).catch(() => {});
+      }
+      await task.finish({ keep: [] });
+      result({ status: "downloaded" });
+    }
+  } else if (job.action === "image_start" || job.action === "image_preflight") {
+    stage = "이미지 작업 열기";
+    if (job.action === "image_start") {
+      const url = await createProject(p);
+      await updateState({ project_url: url, space_id: task.spaceId });
+    } else {
+      await p.goto(job.project_url, { timeout: 12000 });
+    }
+
+    stage = "이미지 생성 설정 확인";
+    await assertComposer(p);
+    const quote = await configureImage(p);
+    if (job.action === "image_start" && quote > job.max_credits) {
+      await updateState({ status: "budget_exceeded", quoted_credits: quote });
+      throw new Error("예상 크레딧 " + quote + "이 상한 " + job.max_credits + "을 초과했습니다.");
+    }
+
+    if (job.reference_image) {
+      stage = "참조 이미지 입력";
+      await uploadReferenceImage(p);
+    }
+
+    stage = "프롬프트 입력 검증";
+    await fillPrompt(p);
+    await click(p, SETTINGS, "제출 전 이미지 설정 재확인");
+    const finalWanted = {
+      "모드": "이미지",
+      "이미지 해상도": job.resolution,
+      "출력 수": "x" + (job.count || 1),
+    };
+    if (job.thinking) finalWanted["사고 수준"] = job.thinking;
+    const finalQuote = checkImageSettings(await settings(p), finalWanted);
+    await closeSettings(p);
+
+    if (job.action === "image_preflight") {
+      await p.reload();
+      await task.finish({ keep: [] });
+      result({ status: "ready", quoted_credits: finalQuote, model: job.model, aspect: job.aspect,
+               resolution: job.resolution, thinking: job.thinking || null, count: job.count || 1 });
+    } else if (finalQuote > job.max_credits) {
+      await updateState({ status: "budget_exceeded", quoted_credits: finalQuote });
+      throw new Error("제출 직전 예상 크레딧이 상한을 넘었습니다.");
+    } else {
+      stage = "이미지 생성 요청 전송";
+      await updateState({ status: "submitting", quoted_credits: finalQuote });
+      await click(p, GENERATE, "요청한 이미지 생성");
+      const visible = await p.waitForFunction(
+        ({ tile, pending }) => Boolean(document.querySelector(tile) || document.querySelector(pending)),
+        { tile: IMAGE_TILE, pending: "flow-pending-tile" },
+        { timeout: 5500 }
+      ).then(() => true, () => false);
+      if (visible) await updateState({ status: "submitted" });
+      result({ status: visible ? "submitted" : "submitting" });
+    }
+  } else if (job.action === "image_collect" || job.action === "image_pull") {
+    stage = "기존 이미지 찾기";
+    if (!(await p.url()).startsWith(job.project_url)) {
+      await p.goto(job.project_url, { timeout: 12000 });
+    }
+    await wait(p, SETTINGS);
+    if (job.action === "image_collect") {
+      await p.waitForFunction(tile => Boolean(document.querySelector(tile)), IMAGE_TILE,
+                              { timeout: 5500 }).catch(() => {});
+    }
+    const tiles = await getImageTiles(p);
+    const selected = job.title ? tiles.filter(t => t.title === job.title) : tiles;
+    const expectedCount = job.count || 1;
+    if (job.action === "image_pull" && selected.length > 1 && !job.title) {
+      throw new Error("일치하는 이미지가 여러 개입니다. 정확한 이미지 제목이 필요합니다.");
+    }
+    if (selected.length === 0 || selected.some(t => !t.ready) || (job.action === "image_collect" && selected.length < expectedCount)) {
+      if (job.action === "image_pull") throw new Error("해당 프로젝트에서 다운로드할 이미지를 찾지 못했습니다.");
+      result({ status: "pending", note: "아직 다운로드 가능한 이미지가 준비되지 않았습니다. 같은 작업을 다시 회수하세요." });
+    } else {
+      stage = "이미지 원본 다운로드";
+      const downloads = [];
+      for (let i = 0; i < selected.length; i++) {
+        downloads.push(await downloadImage(p, selected[i], i));
+      }
+      await updateState({ status: "downloaded", download: downloads[0], downloads });
+      if (job.action === "image_pull") {
+        await readPrompt(p, selected[0], IMAGE_TILE, imageTileButton).catch(() => {});
       }
       await task.finish({ keep: [] });
       result({ status: "downloaded" });

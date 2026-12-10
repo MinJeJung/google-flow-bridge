@@ -20,6 +20,9 @@ jobs:
       - run: uv sync --locked --python 3.12
       - run: uv run --locked python tests/smoke.py
       - run: node --check flow-browser.js
+      - run: node --check flow-aside.js
+      - if: runner.os == 'macOS'
+        run: bash -n setup-macos.sh
       - if: runner.os == 'Windows'
         shell: powershell
         run: |
